@@ -125,9 +125,9 @@ AI recommendation must be exactly one of APPROVE FOR HUMAN REVIEW, REVISE, or RE
   const input = `CAMPAIGN BRIEF\n${brief}\n\nPROJECT STRATEGY NOTES\n${strategyNotes || "NOT PROVIDED"}\n\nPRODUCT FACTS / EVIDENCE / RESTRICTIONS\n${evidenceNotes || "NOT PROVIDED"}\n\nPLANNING SETTINGS\nStart: ${start}\nEnd: ${end}\nFrequency: ${frequency} per channel per week\nPreferred time: ${time || "18:00"}\nChannels: ${channels.join(", ")}\nFormat preferences:\n${channelText}`;
 
   try {
-    // Gemini's free-tier Flash model is used by default. Keep the key server-side.
-    // Gemini structured output accepts a JSON response schema; remove JSON-Schema-only
-    // strictness/array-bound keywords that are not needed by the API response schema.
+    // Gemini 3.5 Flash-Lite is called through Google's Interactions API.
+    // Keep the API key server-side in Vercel environment variables.
+    // This model does not support background interactions, so request synchronously.
     const toGeminiSchema = (node) => {
       if (Array.isArray(node)) return node.map(toGeminiSchema);
       if (!node || typeof node !== "object") return node;
@@ -138,35 +138,58 @@ AI recommendation must be exactly one of APPROVE FOR HUMAN REVIEW, REVISE, or RE
       }
       return out;
     };
-    const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-    const apiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+    const apiResponse = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
       method: "POST",
       headers: {
         "x-goog-api-key": process.env.GEMINI_API_KEY,
         "Content-Type": "application/json"
       },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: instructions }] },
-        contents: [{ role: "user", parts: [{ text: input }] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          responseSchema: toGeminiSchema(schema),
-          temperature: 0.7
+        model,
+        input,
+        system_instruction: instructions,
+        store: false,
+        background: false,
+        generation_config: {
+          thinking_level: "medium",
+          max_output_tokens: 12000
+        },
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: toGeminiSchema(schema)
         }
       })
     });
     const result = await apiResponse.json();
     if (!apiResponse.ok) {
-      console.error("Gemini API error", apiResponse.status, result);
-      const providerMessage = result?.error?.message;
-      return res.status(502).json({ error: providerMessage || "Gemini returned an error. Check the API key, free-tier model availability, rate limits and Vercel logs." });
+      console.error("Gemini Interactions API error", apiResponse.status, result);
+      const providerMessage = result?.error?.message || result?.message;
+      return res.status(502).json({ error: providerMessage || "Gemini returned an error. Check the API key, model access, rate limits and Vercel logs." });
     }
-    const outputText = (result.candidates || []).flatMap(candidate => candidate.content?.parts || []).map(part => part.text || "").join("").trim();
+
+    // Interactions API returns generated text in model_output steps.
+    const outputText = (result.steps || [])
+      .filter(step => step.type === "model_output")
+      .flatMap(step => step.content || [])
+      .filter(part => part.type === "text" || typeof part.text === "string")
+      .map(part => part.text || "")
+      .join("")
+      .trim() || (typeof result.output_text === "string" ? result.output_text.trim() : "");
+
     if (!outputText) {
-      console.error("Gemini returned no text", result.promptFeedback || result.candidates?.[0]?.finishReason);
-      return res.status(502).json({ error: "Gemini returned no structured campaign proposal. The request may have been blocked or hit a response limit." });
+      console.error("Gemini Interactions API returned no text", result.status, result.steps);
+      return res.status(502).json({ error: `Gemini returned no campaign text (status: ${result.status || "unknown"}). Please retry; if it persists, check Vercel function logs.` });
     }
-    const plan = JSON.parse(outputText);
+
+    let plan;
+    try {
+      plan = JSON.parse(outputText);
+    } catch (parseError) {
+      console.error("Gemini returned invalid JSON", parseError, outputText.slice(0, 1200));
+      return res.status(502).json({ error: "Gemini responded, but its campaign output could not be parsed. Please retry." });
+    }
     plan.planning_metadata = {
       start, end, frequency_per_channel_per_week: frequency,
       preferred_time: time || "18:00", channels,

@@ -1,7 +1,7 @@
 {
   "name": "xiaomi-campaign-planner-ai",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "private": true,
-  "description": "Simulation-only Xiaomi campaign planning app with a secure server-side AI endpoint",
+  "description": "Simulation-only Xiaomi campaign planning app with a secure server-side Gemini Interactions API endpoint",
   "engines": { "node": ">=20" }
 }
